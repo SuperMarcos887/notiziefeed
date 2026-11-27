@@ -1,0 +1,38 @@
+name: Aggiorna Consigli Streaming Gist
+
+on:
+  schedule:
+    # Ogni giorno alle 08:00 UTC e ogni venerdì alle 16:00 UTC per il weekend
+    - cron: '0 8 * * *'
+    - cron: '0 16 * * 5'
+  workflow_dispatch:
+
+jobs:
+  sync-editorial:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Prepara configurazione sorgenti
+        env:
+          EDITORIAL_SOURCES_JSON: ${{ secrets.EDITORIAL_SOURCES_JSON }}
+        run: |
+          if [ -n "$EDITORIAL_SOURCES_JSON" ]; then
+            echo "$EDITORIAL_SOURCES_JSON" > tools/editorial-sync/sources.json
+          else
+            cp tools/editorial-sync/sources.example.json tools/editorial-sync/sources.json
+          fi
+
+      - name: Genera e carica consigli_streaming.json su Gist
+        env:
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GITHUB_TOKEN: ${{ secrets.GIST_TOKEN }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          node tools/editorial-sync/sync_editorial_feed.mjs --sources tools/editorial-sync/sources.json --gist-id "$GIST_ID" --token "$GITHUB_TOKEN"
