@@ -1,0 +1,517 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DEFAULT_TMDB_KEY = process.env.TMDB_API_KEY || '4ef0d7355d9ffb5151e987764708ce96';
+const DEFAULT_OUT_FILE = path.join(__dirname, 'consigli_streaming.json');
+const DEFAULT_SOURCES_FILE = path.join(__dirname, 'sources.json');
+const EXAMPLE_SOURCES_FILE = path.join(__dirname, 'sources.example.json');
+
+const STREAMING_KEYWORDS_REGEX =
+  /cosa vedere|streaming|weekend|stasera|netflix|prime video|disney\+|apple tv\+|paramount\+|now tv|nuove uscite|catalogo|da vedere/i;
+
+const PLATFORM_PATTERNS = [
+  { name: 'Netflix', regex: /\bnetflix\b/i },
+  { name: 'Prime Video', regex: /\b(amazon\s*)?prime\s*video\b/i },
+  { name: 'Disney+', regex: /\bdisney\s*(\+|plus)\b/i },
+  { name: 'Apple TV+', regex: /\bapple\s*tv(\+|plus)?\b/i },
+  { name: 'Paramount+', regex: /\bparamount\s*(\+|plus)\b/i },
+  { name: 'NOW', regex: /\bnow(\s*tv)?\b|\bsky\s*cinema\b/i },
+  { name: 'RaiPlay', regex: /\brai\s*play\b/i },
+  { name: 'Mediaset Infinity', regex: /\bmediaset\s*infinity\b|\binfinity\+\b/i },
+  { name: 'MUBI', regex: /\bmubi\b/i },
+  { name: 'Cinema', regex: /\bal cinema\b|\bin sala\b|\bnelle sale\b/i }
+];
+
+const IGNORE_CANDIDATES = new Set([
+  'netflix',
+  'prime video',
+  'amazon prime video',
+  'disney+',
+  'disney plus',
+  'apple tv',
+  'apple tv+',
+  'paramount+',
+  'now',
+  'now tv',
+  'sky',
+  'sky cinema',
+  'raiplay',
+  'mubi',
+  'cinema',
+  'streaming',
+  'cosa vedere',
+  'weekend',
+  'leggi anche',
+  'foto',
+  'trailer',
+  'video',
+  'fonte',
+  'best movie',
+  'best streaming',
+  'redazione',
+  'variety',
+  'deadline',
+  'shondaland',
+  'rotten tomatoes',
+  'hollywood reporter',
+  'imdb'
+]);
+
+function parseCliArgs(argv) {
+  const args = {
+    out: DEFAULT_OUT_FILE,
+    gistId: process.env.GIST_ID || '',
+    token: process.env.GITHUB_TOKEN || '',
+    sourcesPath: fs.existsSync(DEFAULT_SOURCES_FILE) ? DEFAULT_SOURCES_FILE : EXAMPLE_SOURCES_FILE,
+    dryRun: false
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--out' && argv[i + 1]) args.out = path.resolve(argv[++i]);
+    else if (a === '--gist-id' && argv[i + 1]) args.gistId = argv[++i];
+    else if (a === '--token' && argv[i + 1]) args.token = argv[++i];
+    else if (a === '--sources' && argv[i + 1]) args.sourcesPath = path.resolve(argv[++i]);
+    else if (a === '--dry-run') args.dryRun = true;
+  }
+  return args;
+}
+
+function decodeHtml(str = '') {
+  return String(str)
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#039;|&#8217;|&#8216;|&apos;|&rsquo;|&lsquo;/gi, "'")
+    .replace(/&#8220;|&#8221;|&ldquo;|&rdquo;|&laquo;|&raquo;/gi, '"')
+    .replace(/&#8211;|&ndash;/gi, '–')
+    .replace(/&#8212;|&mdash;/gi, '—')
+    .replace(/&#8230;|&hellip;/gi, '...')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) ? String.fromCharCode(n) : '';
+    });
+}
+
+function stripTags(html = '') {
+  return decodeHtml(html.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function extractParagraphs(html = '') {
+  const clean = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<aside[\s\S]*?<\/aside>/gi, ' ')
+    .replace(/<\/(p|div|h2|h3|h4|li|blockquote)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n');
+
+  return clean
+    .split(/\n+/)
+    .map((line) => stripTags(line))
+    .filter((line) => line.length >= 28 && !/^leggi anche:/i.test(line) && !/^foto:/i.test(line));
+}
+
+function detectPlatform(text, fallback = 'Streaming') {
+  for (const p of PLATFORM_PATTERNS) {
+    if (p.regex.test(text || '')) return p.name;
+  }
+  return fallback;
+}
+
+function detectPeriod(title = '') {
+  const low = title.toLowerCase();
+  if (low.includes('weekend') || low.includes('fine settimana')) return 'Weekend';
+  if (low.includes('stasera') || low.includes('oggi')) return 'Oggi';
+  if (low.includes('settimana')) return 'Settimana';
+  if (low.includes('uscite') || low.includes('catalogo')) return 'Nuove Uscite';
+  return 'Consigli';
+}
+
+function formatDateIt(iso) {
+  if (!iso) return undefined;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return undefined;
+  return d.toLocaleDateString('it-IT', { day: '2-digit', month: 'long', year: 'numeric' });
+}
+
+function extractEditorialSectionsFromHtml(html = '') {
+  const blocks = [];
+  const blockRegex = /<(h2|h3|p|li|blockquote)[^>]*>([\s\S]*?)<\/\1>/gi;
+  let m;
+  while ((m = blockRegex.exec(html)) !== null) {
+    const tag = m[1].toLowerCase();
+    const rawInner = m[2];
+    const text = stripTags(rawInner);
+    if (!text || text.length < 4) continue;
+    if (/^leggi anche[:\s]/i.test(text) || /^crediti/i.test(text)) continue;
+
+    const bolds = Array.from(rawInner.matchAll(/<(strong|b|em|i)[^>]*>([\s\S]*?)<\/\1>/gi))
+      .map((b) => stripTags(b[2]).replace(/^["'«»]+|["'«».,:;!?]+$/g, '').trim())
+      .filter((b) => b.length >= 2 && b.length <= 75 && !IGNORE_CANDIDATES.has(b.toLowerCase()));
+
+    blocks.push({ tag, text, bolds });
+  }
+
+  const introParagraphs = [];
+  const rawPicks = [];
+  let currentPlatform = 'Streaming';
+
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i];
+    const platInBlock = detectPlatform(blk.text, '');
+    if (platInBlock) currentPlatform = platInBlock;
+
+    if (i < 3 && blk.tag === 'p' && blk.text.length >= 45 && rawPicks.length === 0) {
+      introParagraphs.push(blk.text);
+    }
+
+    // Caso 1: Heading (h2 / h3) che nomina un titolo o una piattaforma
+    if ((blk.tag === 'h2' || blk.tag === 'h3') && blk.text.length <= 95) {
+      const headingPlat = detectPlatform(blk.text, '');
+      if (headingPlat && blk.text.length <= 35) {
+        currentPlatform = headingPlat;
+        continue;
+      }
+
+      // Raccogli i 1-2 paragrafi successivi come estratto vero dell'articolo
+      const nextParas = [];
+      let quote;
+      for (let j = i + 1; j < Math.min(blocks.length, i + 4); j++) {
+        if (blocks[j].tag === 'h2' || blocks[j].tag === 'h3') break;
+        if (blocks[j].tag === 'blockquote' && !quote) quote = blocks[j].text;
+        else if (blocks[j].text.length >= 35) nextParas.push(blocks[j].text);
+      }
+
+      if (nextParas.length > 0) {
+        const cleanHeadingTitle = blk.bolds[0] || blk.text.replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+        rawPicks.push({
+          candidateTitle: cleanHeadingTitle,
+          platform: detectPlatform(`${blk.text} ${nextParas[0]}`, currentPlatform),
+          headline: blk.text !== cleanHeadingTitle ? blk.text : undefined,
+          articleExcerpt: nextParas.slice(0, 2).join('\n\n'),
+          highlightQuote: quote
+        });
+      }
+      continue;
+    }
+
+    // Caso 2: Paragrafo o list item con titolo in grassetto/corsivo + spiegazione nell'articolo
+    if ((blk.tag === 'p' || blk.tag === 'li') && blk.bolds.length > 0 && blk.text.length >= 50) {
+      for (const cand of blk.bolds) {
+        const wordCount = cand.split(/\s+/).length;
+        if (wordCount > 8) continue;
+        const already = rawPicks.some((r) => r.candidateTitle.toLowerCase() === cand.toLowerCase());
+        if (!already) {
+          // Prendi il paragrafo corrente (e l'eventuale successivo se breve)
+          const extras = [blk.text];
+          if (blk.text.length < 150 && blocks[i + 1]?.tag === 'p' && blocks[i + 1].bolds.length === 0) {
+            extras.push(blocks[i + 1].text);
+          }
+          rawPicks.push({
+            candidateTitle: cand,
+            platform: detectPlatform(blk.text, currentPlatform),
+            articleExcerpt: extras.join('\n\n')
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    introExcerpt: introParagraphs.slice(0, 2).join('\n\n') || extractParagraphs(html)[0] || '',
+    fullText: extractParagraphs(html).join('\n\n'),
+    rawPicks
+  };
+}
+
+const tmdbLookupCache = new Map();
+
+async function verifyTitleOnTmdb(candidateTitle, apiKey) {
+  const key = candidateTitle.toLowerCase().trim();
+  if (tmdbLookupCache.has(key)) return tmdbLookupCache.get(key);
+
+  const cleaned = candidateTitle
+    .replace(/\(\s*(19|20)\d{2}\s*\)/g, '')
+    .replace(/\s*[-–:]\s*(stagione|season)\s*\d+.*/i, '')
+    .trim();
+
+  if (cleaned.length < 2) {
+    tmdbLookupCache.set(key, null);
+    return null;
+  }
+
+  try {
+    const url = `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(
+      apiKey
+    )}&language=it-IT&query=${encodeURIComponent(cleaned)}&include_adult=false`;
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!res.ok) {
+      tmdbLookupCache.set(key, null);
+      return null;
+    }
+    const data = await res.json();
+    const results = Array.isArray(data?.results) ? data.results : [];
+    const mediaResults = results.filter((r) => r.media_type === 'movie' || r.media_type === 'tv');
+    if (mediaResults.length === 0) {
+      tmdbLookupCache.set(key, null);
+      return null;
+    }
+
+    const lowCand = cleaned.toLowerCase();
+    const normC = lowCand.replace(/[^a-z0-9àèéìòù]/gi, '');
+    const best = mediaResults.find((r) => {
+      const t = String(r.title || r.name || '').toLowerCase().trim();
+      const ot = String(r.original_title || r.original_name || '').toLowerCase().trim();
+      const nt = t.replace(/[^a-z0-9àèéìòù]/gi, '');
+      const not = ot.replace(/[^a-z0-9àèéìòù]/gi, '');
+      return t === lowCand || ot === lowCand || nt === normC || not === normC;
+    }) || mediaResults[0];
+
+    const titleIt = best.title || best.name || cleaned;
+    const origTitle = best.original_title || best.original_name || '';
+    const normT = titleIt.toLowerCase().replace(/[^a-z0-9àèéìòù]/gi, '');
+    const normOT = origTitle.toLowerCase().replace(/[^a-z0-9àèéìòù]/gi, '');
+    const matchesStrict =
+      normT === normC ||
+      normOT === normC ||
+      (normC.length >= 4 && (normT.startsWith(normC) || normOT.startsWith(normC)));
+    if (!matchesStrict) {
+      tmdbLookupCache.set(key, null);
+      return null;
+    }
+
+    const dateStr = best.release_date || best.first_air_date || '';
+    const year = dateStr ? parseInt(dateStr.split('-')[0], 10) : undefined;
+    const verified = {
+      tmdbId: best.id,
+      mediaType: best.media_type === 'tv' ? 'tv' : 'movie',
+      title: titleIt,
+      year: Number.isFinite(year) ? year : undefined,
+      posterUrl: best.poster_path ? `https://image.tmdb.org/t/p/w500${best.poster_path}` : undefined,
+      backdropUrl: best.backdrop_path ? `https://image.tmdb.org/t/p/w1280${best.backdrop_path}` : undefined,
+      voteAverage: best.vote_average ? Math.round(best.vote_average * 10) / 10 : undefined,
+      overview: best.overview || undefined
+    };
+
+    tmdbLookupCache.set(key, verified);
+    return verified;
+  } catch {
+    tmdbLookupCache.set(key, null);
+    return null;
+  }
+}
+
+async function fetchWpJsonPosts(source) {
+  const res = await fetch(source.url, {
+    headers: {
+      'User-Agent': 'SuperTeo-EditorialSync/1.0',
+      Accept: 'application/json'
+    }
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} su ${source.url}`);
+  const posts = await res.json();
+  if (!Array.isArray(posts)) return [];
+
+  return posts.map((post) => ({
+    id: String(post.id),
+    title: stripTags(post.title?.rendered || ''),
+    sourceName: source.name,
+    sourceUrl: post.link,
+    publishedAt: post.date,
+    dateLabel: formatDateIt(post.date),
+    coverImageUrl: post._embedded?.['wp:featuredmedia']?.[0]?.source_url || post.jetpack_featured_media_url,
+    html: post.content?.rendered || post.excerpt?.rendered || ''
+  }));
+}
+
+async function fetchRssPosts(sourceName, rssUrl) {
+  const res = await fetch(rssUrl, {
+    headers: {
+      'User-Agent': 'SuperTeo-EditorialSync/1.0',
+      Accept: 'application/rss+xml, application/xml, text/xml'
+    }
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} su ${rssUrl}`);
+  const xml = await res.text();
+  const items = Array.from(xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi));
+
+  return items.slice(0, 20).map((it, idx) => {
+    const blk = it[1];
+    const title = stripTags((blk.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '');
+    const link = decodeHtml(((blk.match(/<link[^>]*>([\s\S]*?)<\/link>/i) || [])[1] || '').trim());
+    const pubDate = ((blk.match(/<pubDate[^>]*>([\s\S]*?)<\/pubDate>/i) || [])[1] || '').trim();
+    const html =
+      (blk.match(/<content:encoded[^>]*>([\s\S]*?)<\/content:encoded>/i) || [])[1] ||
+      (blk.match(/<description[^>]*>([\s\S]*?)<\/description>/i) || [])[1] ||
+      '';
+    const media =
+      (blk.match(/<media:content[^>]*url=["']([^"']+)["']/i) || [])[1] ||
+      (blk.match(/<enclosure[^>]*url=["']([^"']+)["']/i) || [])[1];
+
+    return {
+      id: `rss-${idx}-${title.slice(0, 12)}`,
+      title,
+      sourceName,
+      sourceUrl: link || undefined,
+      publishedAt: pubDate || undefined,
+      dateLabel: formatDateIt(pubDate),
+      coverImageUrl: media,
+      html
+    };
+  });
+}
+
+async function uploadToGist(gistId, token, payloadJson) {
+  const cleanId = gistId.includes('/') ? gistId.split('/').filter(Boolean).pop() : gistId;
+  const res = await fetch(`https://api.github.com/gists/${cleanId}`, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'SuperTeo-EditorialSync/1.0'
+    },
+    body: JSON.stringify({
+      files: {
+        'consigli_streaming.json': {
+          content: payloadJson
+        }
+      }
+    })
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Upload Gist fallito (${res.status}): ${errText.slice(0, 200)}`);
+  }
+}
+
+async function main() {
+  const args = parseCliArgs(process.argv.slice(2));
+  const config = JSON.parse(fs.readFileSync(args.sourcesPath, 'utf8'));
+  const tmdbKey = config.tmdbApiKey || DEFAULT_TMDB_KEY;
+  const maxArticles = Number(config.maxArticles || 6);
+
+  let rawPosts = [];
+  for (const src of config.sources || []) {
+    try {
+      const posts =
+        src.type === 'rss'
+          ? await fetchRssPosts(src.name, src.url)
+          : await fetchWpJsonPosts(src);
+      rawPosts.push(...posts);
+      console.log(`[EditorialSync] Scaricati ${posts.length} articoli da ${src.name}`);
+    } catch (err) {
+      console.warn(`[EditorialSync] Errore su ${src.name}:`, err.message);
+      if (src.fallbackRssUrl) {
+        try {
+          const rssPosts = await fetchRssPosts(src.name, src.fallbackRssUrl);
+          rawPosts.push(...rssPosts);
+          console.log(`[EditorialSync] Fallback RSS OK da ${src.name}: ${rssPosts.length} articoli`);
+        } catch (err2) {
+          console.warn(`[EditorialSync] Fallback RSS fallito su ${src.name}:`, err2.message);
+        }
+      }
+    }
+  }
+
+  // Filtra e dai priorità agli articoli che parlano di consigli su cosa vedere / weekend / nuove uscite
+  const scoreArticleRelevance = (post) => {
+    const title = (post.title || '').toLowerCase();
+    const bodyHead = stripTags(post.html).slice(0, 500).toLowerCase();
+    let score = 0;
+    if (/cosa vedere|nel weekend|fine settimana|stasera/i.test(title)) score += 10;
+    if (/nuove uscite|catalogo|da vedere|dovete recuperare|non perdete|consigli/i.test(title)) score += 6;
+    if (/netflix|prime video|disney\+|apple tv|paramount\+|now|streaming/i.test(title)) score += 4;
+    if (STREAMING_KEYWORDS_REGEX.test(bodyHead)) score += 2;
+    if (/perché.*non ci sono più|che fine hanno fatto|morto|incidente|polemica|gossip|box office/i.test(title)) score -= 8;
+    return score;
+  };
+
+  const relevant = rawPosts
+    .map((p) => ({ post: p, score: scoreArticleRelevance(p) }))
+    .filter((entry) => entry.score >= 4)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxArticles)
+    .map((entry) => entry.post);
+
+  const selectedPosts = relevant.length > 0 ? relevant : rawPosts.slice(0, Math.min(3, maxArticles));
+
+  const articles = [];
+  for (const post of selectedPosts) {
+    const parsed = extractEditorialSectionsFromHtml(post.html);
+    const verifiedPicks = [];
+    const seenTmdb = new Set();
+
+    for (const rawPick of parsed.rawPicks) {
+      const tmdb = await verifyTitleOnTmdb(rawPick.candidateTitle, tmdbKey);
+      if (!tmdb) continue;
+      const dedupeKey = `${tmdb.mediaType}-${tmdb.tmdbId}`;
+      if (seenTmdb.has(dedupeKey)) continue;
+      seenTmdb.add(dedupeKey);
+
+      verifiedPicks.push({
+        id: `${post.id}-${dedupeKey}`,
+        title: tmdb.title,
+        year: tmdb.year,
+        mediaType: tmdb.mediaType,
+        tmdbId: tmdb.tmdbId,
+        platform: rawPick.platform,
+        headline: rawPick.headline,
+        articleExcerpt: rawPick.articleExcerpt,
+        highlightQuote: rawPick.highlightQuote,
+        badge: detectPeriod(post.title),
+        posterUrl: tmdb.posterUrl,
+        backdropUrl: tmdb.backdropUrl,
+        voteAverage: tmdb.voteAverage,
+        overview: tmdb.overview
+      });
+    }
+
+    if (verifiedPicks.length > 0 || parsed.introExcerpt) {
+      articles.push({
+        id: `${post.sourceName.toLowerCase().replace(/\s+/g, '-')}-${post.id}`,
+        title: post.title,
+        period: detectPeriod(post.title),
+        sourceName: post.sourceName,
+        sourceUrl: post.sourceUrl,
+        dateLabel: post.dateLabel,
+        publishedAt: post.publishedAt,
+        coverImageUrl: post.coverImageUrl,
+        introExcerpt: parsed.introExcerpt,
+        fullText: parsed.fullText,
+        picks: verifiedPicks
+      });
+    }
+  }
+
+  const outputFeed = {
+    updatedAt: new Date().toISOString(),
+    headline: 'Cosa Vedere Oggi & Nel Weekend',
+    articles
+  };
+
+  const jsonString = JSON.stringify(outputFeed, null, 2);
+  if (!args.dryRun) {
+    fs.writeFileSync(args.out, jsonString, 'utf8');
+    console.log(`[EditorialSync] Salvato ${args.out} (${articles.length} articoli).`);
+  }
+
+  if (args.gistId && args.token && !args.dryRun) {
+    await uploadToGist(args.gistId, args.token, jsonString);
+    console.log(`[EditorialSync] Aggiornato consigli_streaming.json sul Gist ${args.gistId}!`);
+  }
+}
+
+main().catch((err) => {
+  console.error('[EditorialSync] Errore fatale:', err);
+  process.exit(1);
+});
