@@ -2,8 +2,11 @@ name: Aggiorna Consigli Streaming Gist
 
 on:
   schedule:
-    # Ogni giorno alle 08:00 UTC e ogni venerdì alle 16:00 UTC per il weekend
+    # Ogni giorno alle ~09:00, ~14:30, ~20:30 e ~22:00 ora italiana (UTC+1) + venerdì alle 17:00
     - cron: '0 8 * * *'
+    - cron: '30 13 * * *'
+    - cron: '30 19 * * *'
+    - cron: '0 21 * * *'
     - cron: '0 16 * * 5'
   workflow_dispatch:
 
