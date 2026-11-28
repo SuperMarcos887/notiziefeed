@@ -223,14 +223,61 @@ async function uploadToGist(gistId, token, payloadJson) {
   }
 }
 
+async function fetchExistingGistTrailers(gistId, token) {
+  const cleanId = String(gistId).trim();
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'SuperTeo-TrailersSync/1.0'
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(`https://api.github.com/gists/${cleanId}`, { headers });
+  if (!res.ok) {
+    throw new Error(`Lettura Gist fallita (${res.status})`);
+  }
+  const data = await res.json();
+  const fileContent = data?.files?.['trailer_uscite.json']?.content;
+  if (!fileContent) return [];
+  const parsed = JSON.parse(fileContent);
+  return Array.isArray(parsed?.trailers) ? parsed.trailers : [];
+}
+
 async function main() {
   const args = parseCliArgs(process.argv.slice(2));
   const cfg = JSON.parse(fs.readFileSync(args.sourcesPath, 'utf8'));
   const tmdbKey = cfg.tmdbApiKey || DEFAULT_TMDB_KEY;
   const maxAgeDays = Number(cfg.maxAgeDays || 45);
-  const maxItems = Number(cfg.maxItems || 36);
+  const maxItems = Number(cfg.maxItems || 48);
   const cutoffTs = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
 
+  // 1. Carica trailer esistenti per accumulo incrementale (Gist o file locale)
+  let existingTrailers = [];
+  if (args.gistId) {
+    try {
+      existingTrailers = await fetchExistingGistTrailers(args.gistId, args.token);
+      console.log(`[TrailersSync] Caricati ${existingTrailers.length} trailer esistenti dal Gist.`);
+    } catch (err) {
+      console.warn(`[TrailersSync] Impossibile leggere trailer esistenti dal Gist:`, err.message);
+    }
+  } else if (fs.existsSync(args.out)) {
+    try {
+      const localParsed = JSON.parse(fs.readFileSync(args.out, 'utf8'));
+      if (Array.isArray(localParsed?.trailers)) {
+        existingTrailers = localParsed.trailers;
+        console.log(`[TrailersSync] Caricati ${existingTrailers.length} trailer esistenti da ${args.out}.`);
+      }
+    } catch (err) {
+      console.warn(`[TrailersSync] Impossibile leggere ${args.out}:`, err.message);
+    }
+  }
+
+  const existingByVideoId = new Map();
+  for (const t of existingTrailers) {
+    if (t?.videoId) existingByVideoId.set(t.videoId, t);
+  }
+
+  // 2. Scarica gli ultimi 15 video RSS da ogni canale
   const rawEntries = [];
   for (const ch of cfg.channels || []) {
     try {
@@ -242,31 +289,25 @@ async function main() {
     }
   }
 
-  // Filtra per età recente e ordina cronologicamente (più recenti in cima)
-  const recentSorted = rawEntries
-    .filter((item) => {
-      const ts = new Date(item.publishedAt).getTime();
-      return Number.isNaN(ts) || ts >= cutoffTs;
-    })
-    .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
-
-  // Deduplica per videoId e limita a maxItems
-  const seenVideo = new Set();
-  const uniqueList = [];
-  for (const item of recentSorted) {
-    if (seenVideo.has(item.videoId)) continue;
-    seenVideo.add(item.videoId);
-    uniqueList.push(item);
-    if (uniqueList.length >= maxItems) break;
+  // 3. Arricchisci con TMDb solo i nuovi videoId non ancora presenti in archivio
+  const mergedMap = new Map();
+  for (const [vid, existing] of existingByVideoId.entries()) {
+    const ts = new Date(existing.publishedAt).getTime();
+    if (Number.isNaN(ts) || ts >= cutoffTs) {
+      mergedMap.set(vid, existing);
+    }
   }
 
-  // Arricchisci con TMDb
-  const trailers = [];
-  for (const item of uniqueList) {
+  let newCount = 0;
+  for (const item of rawEntries) {
+    if (!item.videoId || mergedMap.has(item.videoId)) continue;
+    const ts = new Date(item.publishedAt).getTime();
+    if (!Number.isNaN(ts) && ts < cutoffTs) continue;
+
     const cleanTitle = cleanVideoTitleToWorkTitle(item.rawTitle);
     const tmdb = await matchTitleOnTmdb(cleanTitle, tmdbKey);
 
-    trailers.push({
+    mergedMap.set(item.videoId, {
       id: `yt-${item.videoId}`,
       videoId: item.videoId,
       youtubeUrl: item.youtubeUrl,
@@ -285,7 +326,15 @@ async function main() {
       voteAverage: tmdb?.voteAverage,
       overview: tmdb?.overview
     });
+    newCount++;
   }
+
+  // 4. Ordina cronologicamente (più recenti in cima) e limita a maxItems
+  const trailers = Array.from(mergedMap.values())
+    .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
+    .slice(0, maxItems);
+
+  console.log(`[TrailersSync] Totale post-accumulo: ${trailers.length} trailer (${newCount} nuovi aggiunti).`);
 
   const outputFeed = {
     updatedAt: new Date().toISOString(),
