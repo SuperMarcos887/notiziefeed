@@ -1,0 +1,47 @@
+{
+  "tmdbApiKey": "4ef0d7355d9ffb5151e987764708ce96",
+  "maxAgeDays": 45,
+  "maxItems": 36,
+  "channels": [
+    {
+      "platform": "Netflix",
+      "name": "Netflix Italia",
+      "channelId": "UCi_T2R1AzOCun4-PI4Or2ng"
+    },
+    {
+      "platform": "Prime Video",
+      "name": "Prime Video Italia",
+      "channelId": "UCAaBGiU1C74gFgRcJTivj4w"
+    },
+    {
+      "platform": "Disney+",
+      "name": "Disney+ Italia",
+      "channelId": "UCF6y68V96phFE4BJPIlAu0g"
+    },
+    {
+      "platform": "Paramount+",
+      "name": "Paramount+ Italia",
+      "channelId": "UCgw3bg9bEQBg3OW6ERQwuWw"
+    },
+    {
+      "platform": "Apple TV+",
+      "name": "Apple TV",
+      "channelId": "UC1Myj674wRVXB9I4c6Hm5zA"
+    },
+    {
+      "platform": "NOW",
+      "name": "Sky Italia / NOW",
+      "channelId": "UCg9aAI2ueYPFemOhzXR447g"
+    },
+    {
+      "platform": "Cinema",
+      "name": "Warner Bros. Italia",
+      "channelId": "UCIQ5iN8wzGkKyXJeX6eR50Q"
+    },
+    {
+      "platform": "Cinema",
+      "name": "Universal Pictures Italia",
+      "channelId": "UCnQxdwiEfaRCkbIxV873N0g"
+    }
+  ]
+}
