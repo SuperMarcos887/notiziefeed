@@ -32,10 +32,11 @@ jobs:
             cp tools/editorial-sync/sources.example.json tools/editorial-sync/sources.json
           fi
 
-      - name: Genera e carica consigli_streaming.json su Gist
+      - name: Genera e carica consigli_streaming.json e trailer_uscite.json su Gist
         env:
           GIST_ID: ${{ secrets.GIST_ID }}
           GITHUB_TOKEN: ${{ secrets.GIST_TOKEN }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
           node tools/editorial-sync/sync_editorial_feed.mjs --sources tools/editorial-sync/sources.json --gist-id "$GIST_ID" --token "$GITHUB_TOKEN"
+          node tools/editorial-sync/sync_trailers_feed.mjs --sources tools/editorial-sync/trailer_sources.example.json --gist-id "$GIST_ID" --token "$GITHUB_TOKEN"
