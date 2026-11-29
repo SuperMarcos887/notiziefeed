@@ -1,12 +1,17 @@
 {
   "tmdbApiKey": "4ef0d7355d9ffb5151e987764708ce96",
-  "maxArticles": 6,
+  "maxArticles": 8,
   "sources": [
     {
       "name": "Best Movie",
       "type": "wp-json",
       "url": "https://www.bestmovie.it/wp-json/wp/v2/posts?per_page=80&_embed=1",
       "fallbackRssUrl": "https://www.bestmovie.it/feed/"
+    },
+    {
+      "name": "Everyeye Cinema",
+      "type": "rss",
+      "url": "https://cinema.everyeye.it/feed/"
     }
   ]
 }
