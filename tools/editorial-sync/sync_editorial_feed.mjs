@@ -468,6 +468,7 @@ async function main() {
   const selectedPosts = relevant.length > 0 ? relevant : rawPosts.slice(0, Math.min(3, maxArticles));
 
   const articles = [];
+  const coveredTmdbKeys = new Set();
   for (const post of selectedPosts) {
     const parsed = extractEditorialSectionsFromHtml(post.html);
     const verifiedPicks = [];
@@ -498,7 +499,17 @@ async function main() {
       });
     }
 
+    // Evita articoli doppioni cross-testata sullo stesso identico film/serie (1-2 titoli già coperti)
+    if (verifiedPicks.length > 0 && verifiedPicks.length <= 2) {
+      const allAlreadyCovered = verifiedPicks.every((p) => coveredTmdbKeys.has(`${p.mediaType}-${p.tmdbId}`));
+      if (allAlreadyCovered) {
+        console.log(`[EditorialSync] Scartato duplicato cross-testata: "${post.title}"`);
+        continue;
+      }
+    }
+
     if (verifiedPicks.length > 0 || parsed.introExcerpt) {
+      verifiedPicks.forEach((p) => coveredTmdbKeys.add(`${p.mediaType}-${p.tmdbId}`));
       articles.push({
         id: `${post.sourceName.toLowerCase().replace(/\s+/g, '-')}-${post.id}`,
         title: post.title,
