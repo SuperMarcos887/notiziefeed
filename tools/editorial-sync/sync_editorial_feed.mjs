@@ -436,12 +436,34 @@ async function main() {
     return score;
   };
 
-  const relevant = rawPosts
-    .map((p) => ({ post: p, score: scoreArticleRelevance(p) }))
+  const relevantByDate = rawPosts
+    .map((p) => ({
+      post: p,
+      score: scoreArticleRelevance(p),
+      ts: p.publishedAt ? new Date(p.publishedAt).getTime() : 0
+    }))
     .filter((entry) => entry.score >= 4)
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => (Number.isNaN(b.ts) ? 0 : b.ts) - (Number.isNaN(a.ts) ? 0 : a.ts))
     .slice(0, maxArticles)
     .map((entry) => entry.post);
+
+  // Dal Giovedì alla Domenica (fuso Europe/Rome), l'articolo Weekend recente (ultimi 4 giorni) resta al #1;
+  // dal Lunedì al Mercoledì, tutti gli articoli restano ordinati semplicemente dal più recente.
+  let relevant = relevantByDate;
+  const romeWeekday = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Rome', weekday: 'short' }).format(new Date());
+  const isWeekendWindow = ['Thu', 'Fri', 'Sat', 'Sun'].includes(romeWeekday);
+  if (isWeekendWindow && relevantByDate.length > 1) {
+    const fourDaysAgo = Date.now() - 4 * 24 * 60 * 60 * 1000;
+    const weekendIdx = relevantByDate.findIndex((p) => {
+      const isWeekendTitle = detectPeriod(p.title) === 'Weekend';
+      const ts = p.publishedAt ? new Date(p.publishedAt).getTime() : 0;
+      return isWeekendTitle && (Number.isNaN(ts) || ts >= fourDaysAgo);
+    });
+    if (weekendIdx > 0) {
+      const [wk] = relevantByDate.splice(weekendIdx, 1);
+      relevant = [wk, ...relevantByDate];
+    }
+  }
 
   const selectedPosts = relevant.length > 0 ? relevant : rawPosts.slice(0, Math.min(3, maxArticles));
 
