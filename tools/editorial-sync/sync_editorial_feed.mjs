@@ -59,7 +59,32 @@ const IGNORE_CANDIDATES = new Set([
   'shondaland',
   'rotten tomatoes',
   'hollywood reporter',
-  'imdb'
+  'imdb',
+  'thriller',
+  'horror',
+  'drama',
+  'drammatico',
+  'commedia',
+  'comedy',
+  'azione',
+  'action',
+  'crime',
+  'sci-fi',
+  'fantasy',
+  'mystery',
+  'mistero',
+  'romantico',
+  'documentario',
+  'animazione',
+  'serie tv',
+  'film',
+  'stagione',
+  'stagioni',
+  'episodio',
+  'episodi',
+  'miniserie',
+  'miniseries',
+  'piattaforma'
 ]);
 
 function parseCliArgs(argv) {
@@ -343,7 +368,7 @@ async function fetchRssPosts(sourceName, rssUrl) {
   const xml = await res.text();
   const items = Array.from(xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi));
 
-  return items.slice(0, 20).map((it, idx) => {
+  return items.slice(0, 50).map((it, idx) => {
     const blk = it[1];
     const title = stripTags((blk.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '');
     const link = decodeHtml(((blk.match(/<link[^>]*>([\s\S]*?)<\/link>/i) || [])[1] || '').trim());
@@ -444,7 +469,6 @@ async function main() {
     }))
     .filter((entry) => entry.score >= 4)
     .sort((a, b) => (Number.isNaN(b.ts) ? 0 : b.ts) - (Number.isNaN(a.ts) ? 0 : a.ts))
-    .slice(0, maxArticles)
     .map((entry) => entry.post);
 
   // Dal Giovedì alla Domenica (fuso Europe/Rome), l'articolo Weekend recente (ultimi 4 giorni) resta al #1;
@@ -464,6 +488,7 @@ async function main() {
       relevant = [wk, ...relevantByDate];
     }
   }
+  relevant = relevant.slice(0, maxArticles);
 
   const selectedPosts = relevant.length > 0 ? relevant : rawPosts.slice(0, Math.min(3, maxArticles));
 
