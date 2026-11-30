@@ -84,8 +84,47 @@ const IGNORE_CANDIDATES = new Set([
   'episodi',
   'miniserie',
   'miniseries',
-  'piattaforma'
+  'piattaforma',
+  // Generi/formati spesso evidenziati in grassetto nei pezzi editoriali (es. "true crime" → film "True Crime" 1999)
+  'true crime',
+  'crime drama',
+  'docuserie',
+  'docu-serie',
+  'docufilm',
+  'docu-film',
+  'serie',
+  'reality',
+  'reality show',
+  'anime',
+  'k-drama',
+  'sitcom',
+  'western',
+  'noir',
+  'biopic',
+  'thriller psicologico',
+  'horror psicologico',
+  'spin-off',
+  'spin off',
+  'prequel',
+  'sequel',
+  'remake',
+  'reboot',
+  'hulu',
+  'max',
+  'hbo',
+  'hbo max'
 ]);
+
+/**
+ * Un'evidenziazione (grassetto/corsivo) è un possibile titolo solo se inizia con maiuscola o cifra:
+ * nei pezzi editoriali italiani i titoli sono sempre capitalizzati ("Murdaugh: Morte in famiglia"),
+ * mentre le parole in minuscolo sono enfasi o generi ("true crime", "uno dei processi più sensazionali").
+ */
+function looksLikeTitleCandidate(text = '') {
+  const firstChar = (text.match(/[\p{L}\p{N}]/u) || [])[0];
+  if (!firstChar) return false;
+  return /\p{N}/u.test(firstChar) || firstChar !== firstChar.toLowerCase();
+}
 
 function parseCliArgs(argv) {
   const args = {
@@ -180,7 +219,7 @@ function extractEditorialSectionsFromHtml(html = '') {
 
     const bolds = Array.from(rawInner.matchAll(/<(strong|b|em|i)[^>]*>([\s\S]*?)<\/\1>/gi))
       .map((b) => stripTags(b[2]).replace(/^["'«»]+|["'«».,:;!?]+$/g, '').trim())
-      .filter((b) => b.length >= 2 && b.length <= 75 && !IGNORE_CANDIDATES.has(b.toLowerCase()));
+      .filter((b) => b.length >= 2 && b.length <= 75 && !IGNORE_CANDIDATES.has(b.toLowerCase()) && looksLikeTitleCandidate(b));
 
     blocks.push({ tag, text, bolds });
   }
@@ -307,7 +346,12 @@ async function verifyTitleOnTmdb(candidateTitle, apiKey) {
     const matchesStrict =
       normT === normC ||
       normOT === normC ||
-      (normC.length >= 4 && (normT.startsWith(normC) || normOT.startsWith(normC)));
+      // Prefisso accettato solo se copre gran parte del titolo (es. "Dune" → "Dune: Parte Due"), non un nome
+      // di persona in grassetto che apre il titolo di un documentario ("Alex Murdaugh" → "Alex Murdaugh: Death. Deception. Power")
+      (normC.length >= 4 && (
+        (normT.startsWith(normC) && normC.length >= normT.length * 0.6) ||
+        (normOT.startsWith(normC) && normC.length >= normOT.length * 0.6)
+      ));
     if (!matchesStrict) {
       tmdbLookupCache.set(key, null);
       return null;
