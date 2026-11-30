@@ -126,6 +126,27 @@ function looksLikeTitleCandidate(text = '') {
   return /\p{N}/u.test(firstChar) || firstChar !== firstChar.toLowerCase();
 }
 
+/**
+ * Toglie il nome della piattaforma attaccato al titolo in grassetto
+ * ("Prime Video Svergognata" → "Svergognata", "Netflix: Adolescence" → "Adolescence").
+ */
+const PLATFORM_PREFIX_RE =
+  /^(?:amazon\s+)?(?:netflix|prime\s+video|disney\s*\+|disney\s+plus|apple\s+tv\s*\+?|paramount\s*\+|now(?:\s+tv)?|sky(?:\s+atlantic|\s+cinema)?|raiplay|rai\s+\d|mediaset\s+infinity|hbo\s+max|max|hulu|mubi)\s*[:\-–—]?\s+/i;
+function stripPlatformPrefix(text = '') {
+  const stripped = text.replace(PLATFORM_PREFIX_RE, '').trim();
+  return stripped.length >= 2 ? stripped : text;
+}
+
+/** Normalizza per confronti testuali (minuscolo, senza accenti né punteggiatura) */
+function normalizeForMatch(text = '') {
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
 function parseCliArgs(argv) {
   const args = {
     out: DEFAULT_OUT_FILE,
@@ -218,7 +239,7 @@ function extractEditorialSectionsFromHtml(html = '') {
     if (/^leggi anche[:\s]/i.test(text) || /^crediti/i.test(text)) continue;
 
     const bolds = Array.from(rawInner.matchAll(/<(strong|b|em|i)[^>]*>([\s\S]*?)<\/\1>/gi))
-      .map((b) => stripTags(b[2]).replace(/^["'«»]+|["'«».,:;!?]+$/g, '').trim())
+      .map((b) => stripPlatformPrefix(stripTags(b[2]).replace(/^["'«»]+|["'«».,:;!?]+$/g, '').trim()))
       .filter((b) => b.length >= 2 && b.length <= 75 && !IGNORE_CANDIDATES.has(b.toLowerCase()) && looksLikeTitleCandidate(b));
 
     blocks.push({ tag, text, bolds });
@@ -540,7 +561,7 @@ async function main() {
   const coveredTmdbKeys = new Set();
   for (const post of selectedPosts) {
     const parsed = extractEditorialSectionsFromHtml(post.html);
-    const verifiedPicks = [];
+    let verifiedPicks = [];
     const seenTmdb = new Set();
 
     for (const rawPick of parsed.rawPicks) {
@@ -566,6 +587,27 @@ async function main() {
         voteAverage: tmdb.voteAverage,
         overview: tmdb.overview
       });
+    }
+
+    // Notizia dedicata a un titolo: se il titolo dell'articolo nomina uno dei titoli citati (anche non ancora presente
+    // su TMDb, es. una docuserie appena uscita), tieni solo i titoli verificati nominati nel titolo dell'articolo e scarta
+    // le opere citate di passaggio (es. i precedenti lavori del regista). Le liste "Cosa vedere…" non nominano titoli
+    // nel titolo dell'articolo e restano invariate.
+    {
+      const headlineNorm = ` ${normalizeForMatch(post.title)} `;
+      const namedInHeadline = (t) => {
+        const n = normalizeForMatch(t);
+        return n.length >= 4 && headlineNorm.includes(` ${n} `);
+      };
+      const headlineNamesACandidate =
+        parsed.rawPicks.some((c) => namedInHeadline(c.candidateTitle)) || verifiedPicks.some((p) => namedInHeadline(p.title));
+      if (headlineNamesACandidate) {
+        const focused = verifiedPicks.filter((p) => namedInHeadline(p.title));
+        if (focused.length < verifiedPicks.length) {
+          console.log(`[EditorialSync] Notizia mirata "${post.title}": tengo ${focused.map((p) => p.title).join(', ') || 'nessun titolo (non ancora su TMDb)'}`);
+          verifiedPicks = focused;
+        }
+      }
     }
 
     // Evita articoli doppioni cross-testata sullo stesso identico film/serie (1-2 titoli già coperti)
