@@ -17,9 +17,10 @@ const STREAMING_KEYWORDS_REGEX =
 const PLATFORM_PATTERNS = [
   { name: 'Netflix', regex: /\bnetflix\b/i },
   { name: 'Prime Video', regex: /\b(amazon\s*)?prime\s*video\b/i },
-  { name: 'Disney+', regex: /\bdisney\s*(\+|plus)\b/i },
-  { name: 'Apple TV+', regex: /\bapple\s*tv(\+|plus)?\b/i },
-  { name: 'Paramount+', regex: /\bparamount\s*(\+|plus)\b/i },
+  // "\+" non è una lettera: niente \b subito dopo, altrimenti "Disney+" a fine testo o prima di ")" non viene riconosciuto
+  { name: 'Disney+', regex: /\bdisney\s*(?:\+|plus\b)/i },
+  { name: 'Apple TV+', regex: /\bapple\s*tv(?:\+|\s*plus\b|\b)/i },
+  { name: 'Paramount+', regex: /\bparamount\s*(?:\+|plus\b)/i },
   { name: 'NOW', regex: /\bnow(\s*tv)?\b|\bsky\s*cinema\b/i },
   { name: 'RaiPlay', regex: /\brai\s*play\b/i },
   { name: 'Mediaset Infinity', regex: /\bmediaset\s*infinity\b|\binfinity\+\b/i },
@@ -137,6 +138,29 @@ function stripPlatformPrefix(text = '') {
   return stripped.length >= 2 ? stripped : text;
 }
 
+/**
+ * Titoli in grassetto degli articoli-lista con data o numero e anno/piattaforme tra parentesi:
+ * "1 dicembre – Mamma, ho perso l'aereo (1990 – Disney+)." → "Mamma, ho perso l'aereo" (anno 1990, Disney+).
+ * Anno e piattaforme vengono ricordati per scegliere su TMDb l'opera giusta tra gli omonimi.
+ */
+const MONTHS_IT = 'gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre';
+const LEADING_LIST_MARK_RE = new RegExp(`^(?:#?\\d{1,2}[.)]\\s+|\\d{1,2}°?\\s+(?:${MONTHS_IT})\\s*[–—-]\\s*)`, 'i');
+const TRAILING_YEAR_RE = /\s*\(\s*((?:19|20)\d{2})\s*(?:[–—,-]\s*([^)]*))?\)\s*$/;
+const candidateHints = new Map();
+function cleanBoldCandidate(raw = '') {
+  let t = raw.trim().replace(/^["'«»]+|["'«».,:;!?]+$/g, '').trim();
+  t = t.replace(LEADING_LIST_MARK_RE, '').trim();
+  const m = t.match(TRAILING_YEAR_RE);
+  let hint = null;
+  if (m) {
+    t = t.slice(0, m.index).trim();
+    hint = { year: Number(m[1]), platformText: (m[2] || '').trim() };
+  }
+  t = stripPlatformPrefix(t.replace(/^["'«»]+|["'«».,:;!?]+$/g, '').trim());
+  if (hint && t) candidateHints.set(t.toLowerCase(), hint);
+  return t;
+}
+
 /** Normalizza per confronti testuali (minuscolo, senza accenti né punteggiatura) */
 function normalizeForMatch(text = '') {
   return text
@@ -146,6 +170,14 @@ function normalizeForMatch(text = '') {
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 }
+
+/** Titoli di articoli-lista ("Cosa vedere nel weekend", "24 film da vedere", "Le uscite di dicembre"): tutti i titoli contano */
+const LIST_ARTICLE_RE =
+  /cosa vedere|\b\d+\s+(?:film|serie|titoli|documentari|anime|cose|motivi)\b|migliori|uscite|novit[àa]|calendario|catalogo|weekend|fine settimana|stasera in tv|da recuperare|classifica/i;
+
+/** Titoli di notizie su un'opera non nominata ("Questa serie…", "C'è un thriller…", "Una nuova miniserie…") */
+const UNNAMED_SUBJECT_RE =
+  /\b(?:questa|questo|questi|queste)\b|\bquest['’]|c['’]è\s+(?:un|una|uno)\b|^\s*(?:un|una|uno)\s+(?:\S+\s+)?(?:serie|film|thriller|horror|docuserie|miniserie|commedia|dramma|anime)\b/i;
 
 function parseCliArgs(argv) {
   const args = {
@@ -239,7 +271,7 @@ function extractEditorialSectionsFromHtml(html = '') {
     if (/^leggi anche[:\s]/i.test(text) || /^crediti/i.test(text)) continue;
 
     const bolds = Array.from(rawInner.matchAll(/<(strong|b|em|i)[^>]*>([\s\S]*?)<\/\1>/gi))
-      .map((b) => stripPlatformPrefix(stripTags(b[2]).replace(/^["'«»]+|["'«».,:;!?]+$/g, '').trim()))
+      .map((b) => cleanBoldCandidate(stripTags(b[2])))
       .filter((b) => b.length >= 2 && b.length <= 75 && !IGNORE_CANDIDATES.has(b.toLowerCase()) && looksLikeTitleCandidate(b));
 
     blocks.push({ tag, text, bolds });
@@ -292,7 +324,9 @@ function extractEditorialSectionsFromHtml(html = '') {
     if ((blk.tag === 'p' || blk.tag === 'li') && blk.bolds.length > 0 && blk.text.length >= 50) {
       for (const cand of blk.bolds) {
         const wordCount = cand.split(/\s+/).length;
-        if (wordCount > 8) continue;
+        // Le voci di una lista con data/anno ("22 dicembre – Mamma, ho riperso l'aereo: mi sono smarrito a New York (1992)")
+        // possono avere titoli lunghi
+        if (wordCount > (candidateHints.has(cand.toLowerCase()) ? 14 : 8)) continue;
         const already = rawPicks.some((r) => r.candidateTitle.toLowerCase() === cand.toLowerCase());
         if (!already) {
           // Prendi il paragrafo corrente (e l'eventuale successivo se breve)
@@ -300,9 +334,12 @@ function extractEditorialSectionsFromHtml(html = '') {
           if (blk.text.length < 150 && blocks[i + 1]?.tag === 'p' && blocks[i + 1].bolds.length === 0) {
             extras.push(blocks[i + 1].text);
           }
+          const hint = candidateHints.get(cand.toLowerCase());
           rawPicks.push({
             candidateTitle: cand,
-            platform: detectPlatform(blk.text, currentPlatform),
+            // Voce con anno tra parentesi: valgono solo le piattaforme indicate lì (nessuna → "Streaming")
+            platform: hint ? detectPlatform(hint.platformText, 'Streaming') : detectPlatform(blk.text, currentPlatform),
+            yearHint: hint?.year,
             articleExcerpt: extras.join('\n\n')
           });
         }
@@ -319,8 +356,8 @@ function extractEditorialSectionsFromHtml(html = '') {
 
 const tmdbLookupCache = new Map();
 
-async function verifyTitleOnTmdb(candidateTitle, apiKey) {
-  const key = candidateTitle.toLowerCase().trim();
+async function verifyTitleOnTmdb(candidateTitle, apiKey, yearHint) {
+  const key = `${candidateTitle.toLowerCase().trim()}|${yearHint || ''}`;
   if (tmdbLookupCache.has(key)) return tmdbLookupCache.get(key);
 
   const cleaned = candidateTitle
@@ -352,13 +389,27 @@ async function verifyTitleOnTmdb(candidateTitle, apiKey) {
 
     const lowCand = cleaned.toLowerCase();
     const normC = lowCand.replace(/[^a-z0-9àèéìòù]/gi, '');
-    const best = mediaResults.find((r) => {
+    const isTitleMatch = (r) => {
       const t = String(r.title || r.name || '').toLowerCase().trim();
       const ot = String(r.original_title || r.original_name || '').toLowerCase().trim();
       const nt = t.replace(/[^a-z0-9àèéìòù]/gi, '');
       const not = ot.replace(/[^a-z0-9àèéìòù]/gi, '');
       return t === lowCand || ot === lowCand || nt === normC || not === normC;
-    }) || mediaResults[0];
+    };
+    const resultYear = (r) => parseInt(String(r.release_date || r.first_air_date || '').slice(0, 4), 10);
+    const titleMatches = mediaResults.filter(isTitleMatch);
+    let best = titleMatches[0] || mediaResults[0];
+    // Anno indicato nell'articolo ("Mamma, ho perso l'aereo (1990 – Disney+)"): tra gli omonimi vince l'anno più vicino
+    // (es. "C'è posta per te" 1998 film e non il programma TV omonimo)
+    if (yearHint && titleMatches.length > 1) {
+      best = [...titleMatches].sort(
+        (a, b) => Math.abs((resultYear(a) || 0) - yearHint) - Math.abs((resultYear(b) || 0) - yearHint)
+      )[0];
+    }
+    if (yearHint && Number.isFinite(resultYear(best)) && Math.abs(resultYear(best) - yearHint) > 1) {
+      tmdbLookupCache.set(key, null);
+      return null;
+    }
 
     const titleIt = best.title || best.name || cleaned;
     const origTitle = best.original_title || best.original_name || '';
@@ -563,13 +614,15 @@ async function main() {
     const parsed = extractEditorialSectionsFromHtml(post.html);
     let verifiedPicks = [];
     const seenTmdb = new Set();
+    const candidateByPickId = new Map();
 
     for (const rawPick of parsed.rawPicks) {
-      const tmdb = await verifyTitleOnTmdb(rawPick.candidateTitle, tmdbKey);
+      const tmdb = await verifyTitleOnTmdb(rawPick.candidateTitle, tmdbKey, rawPick.yearHint);
       if (!tmdb) continue;
       const dedupeKey = `${tmdb.mediaType}-${tmdb.tmdbId}`;
       if (seenTmdb.has(dedupeKey)) continue;
       seenTmdb.add(dedupeKey);
+      candidateByPickId.set(`${post.id}-${dedupeKey}`, rawPick.candidateTitle);
 
       verifiedPicks.push({
         id: `${post.id}-${dedupeKey}`,
@@ -593,7 +646,59 @@ async function main() {
     // su TMDb, es. una docuserie appena uscita), tieni solo i titoli verificati nominati nel titolo dell'articolo e scarta
     // le opere citate di passaggio (es. i precedenti lavori del regista). Le liste "Cosa vedere…" non nominano titoli
     // nel titolo dell'articolo e restano invariate.
-    {
+    //
+    // Notizia su un titolo non nominato ("Questa nuovissima serie su Netflix…", "C'è un thriller di 6 episodi…"):
+    // il soggetto è il titolo citato più volte nel testo; le opere citate di passaggio (precedenti lavori di autori
+    // e attori, paragoni) compaiono una o due volte e vengono scartate. Vale anche se il titolo nomina un paragone
+    // ("…ha già battuto Hunger Games al suo stesso gioco").
+    const isListArticle = LIST_ARTICLE_RE.test(post.title);
+    const isUnnamedSubject = !isListArticle && UNNAMED_SUBJECT_RE.test(post.title);
+
+    // Lista con voci datate/numerate e anno tra parentesi ("1 dicembre – Titolo (1990 – Disney+)"): contano solo le voci,
+    // non i titoli citati di passaggio nelle descrizioni (es. il remake "C'è posta per te" nella voce di un altro film)
+    const hintedCandidates = parsed.rawPicks.filter((r) => r.yearHint).map((r) => r.candidateTitle);
+    if (isListArticle && hintedCandidates.length >= 3) {
+      const before = verifiedPicks.length;
+      verifiedPicks = verifiedPicks.filter((p) => hintedCandidates.includes(candidateByPickId.get(p.id)));
+      if (verifiedPicks.length < before) {
+        console.log(`[EditorialSync] Lista con voci datate "${post.title}": ${verifiedPicks.length} voci (scartati ${before - verifiedPicks.length} titoli citati di passaggio)`);
+      }
+    }
+    if (isUnnamedSubject && verifiedPicks.length > 1) {
+      const textNorm = ` ${normalizeForMatch(`${parsed.fullText} ${parsed.rawPicks.map((r) => r.articleExcerpt || '').join(' ')}`)} `;
+      const textLower = `${parsed.fullText} ${parsed.rawPicks.map((r) => r.articleExcerpt || '').join(' ')}`.toLowerCase();
+      const mentions = (t = '') => {
+        const n = normalizeForMatch(t);
+        const normCount = n.length >= 2 ? textNorm.split(` ${n} `).length - 1 : 0;
+        // Titoli con simboli ("3%") si perdono nella normalizzazione: conta anche il testo letterale
+        const literalCount = t.trim().length >= 2 ? textLower.split(t.trim().toLowerCase()).length - 1 : 0;
+        return Math.max(normCount, literalCount);
+      };
+      // Un titolo nominato nel titolo della notizia accanto a "questa serie" è un paragone
+      // ("…ha già battuto Hunger Games", "…il problema di Reacher"): il soggetto è un altro.
+      const headlineNorm = ` ${normalizeForMatch(post.title)} `;
+      const notInHeadline = verifiedPicks.filter((p) => {
+        const n = normalizeForMatch(candidateByPickId.get(p.id) || p.title);
+        return !(n.length >= 4 && headlineNorm.includes(` ${n} `));
+      });
+      const pool = notInHeadline.length > 0 ? notInHeadline : verifiedPicks;
+      // Solo tra i titoli verificati su TMDb: i nomi di attori/registi in grassetto non sono candidati.
+      let top = pool[0];
+      let topCount = top ? mentions(candidateByPickId.get(top.id)) : 0;
+      for (const p of pool.slice(1)) {
+        const c = mentions(candidateByPickId.get(p.id));
+        if (c > topCount) {
+          top = p;
+          topCount = c;
+        }
+      }
+      if (process.env.EDITORIAL_DEBUG) console.log('  menzioni:', verifiedPicks.map((p) => `${p.title}=${mentions(candidateByPickId.get(p.id))}`).join(', '));
+      const focused = top ? [top] : [];
+      if (focused.length < verifiedPicks.length) {
+        console.log(`[EditorialSync] Notizia su un titolo "${post.title}": tengo ${top.title} (${topCount} menzioni)`);
+        verifiedPicks = focused;
+      }
+    } else {
       const headlineNorm = ` ${normalizeForMatch(post.title)} `;
       const namedInHeadline = (t) => {
         const n = normalizeForMatch(t);
