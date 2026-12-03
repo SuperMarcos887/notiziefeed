@@ -21,6 +21,7 @@ const PLATFORM_PATTERNS = [
   { name: 'Disney+', regex: /\bdisney\s*(?:\+|plus\b)/i },
   { name: 'Apple TV+', regex: /\bapple\s*tv(?:\+|\s*plus\b|\b)/i },
   { name: 'Paramount+', regex: /\bparamount\s*(?:\+|plus\b)/i },
+  { name: 'HBO Max', regex: /\bhbo(?:\s*max)?\b/i },
   { name: 'NOW', regex: /\bnow(\s*tv)?\b|\bsky\s*cinema\b/i },
   { name: 'RaiPlay', regex: /\brai\s*play\b/i },
   { name: 'Mediaset Infinity', regex: /\bmediaset\s*infinity\b|\binfinity\+\b/i },
@@ -178,6 +179,10 @@ const LIST_ARTICLE_RE =
 /** Titoli di notizie su un'opera non nominata ("Questa serie…", "C'è un thriller…", "Una nuova miniserie…") */
 const UNNAMED_SUBJECT_RE =
   /\b(?:questa|questo|questi|queste)\b|\bquest['’]|c['’]è\s+(?:un|una|uno)\b|^\s*(?:un|una|uno)\s+(?:\S+\s+)?(?:serie|film|thriller|horror|docuserie|miniserie|commedia|dramma|anime)\b/i;
+
+/** Titoli che aprono con l'articolo e il genere ("Il thriller horror di Netflix che…", "La serie che…") */
+const ARTICLE_LED_SUBJECT_RE =
+  /^\s*(?:il|lo|la|l['’]|i|gli|le)\s*(?:\S+\s+){0,2}?(?:serie|film|thriller|horror|docuserie|miniserie|commedia|dramma|anime|fantasy|giallo)\b/i;
 
 function parseCliArgs(argv) {
   const args = {
@@ -354,10 +359,81 @@ function extractEditorialSectionsFromHtml(html = '') {
   };
 }
 
+/** Posizione della prima citazione del titolo nel testo (senza badare a maiuscole e spazi prima della virgola) */
+function findMention(text = '', candidateTitle = '') {
+  const low = text.toLowerCase();
+  const cand = candidateTitle.toLowerCase().trim();
+  if (!cand) return -1;
+  const idx = low.indexOf(cand);
+  if (idx >= 0) return idx;
+  // "Seveso - Il disastro" nel testo può avere il trattino lungo
+  return low.replace(/[–—]/g, '-').indexOf(cand.replace(/[–—]/g, '-'));
+}
+
+const TV_WORDS_RE = /\b(?:mini|docu|docu-)?seri[ea]\b|\bserie tv\b|\bstagion[ei]\b|\bepisod[io]\b|\bpuntat[ae]\b|\bfiction\b|\bsitcom\b|\bshow\b|\breality\b/i;
+const MOVIE_WORDS_RE = /\bfilm\b|\blungometraggio\b|\bpellicola\b|\bcinepanettone\b|\bdocufilm\b|\bal cinema\b|\bin sala\b/i;
+const NEW_RELEASE_RE =
+  /\bnuov[aoie]\b|\bdebutt|\bdisponibile (?:dal|da)\b|\barriv[ao]\b|\bin arrivo\b|\besce\b|\buscit[ao]\b|\bin uscita\b|\bnovit|\banteprima\b|\bprima serata\b|\bpremiere\b|\brinnovat|\btorna\b|\btorner/i;
+
+/**
+ * Contesto della citazione nell'articolo, per scegliere su TMDb l'opera giusta tra gli omonimi:
+ * - tipo: "Orgoglio e pregiudizio, la nuova miniserie Netflix" → serie (vince la parola più vicina al titolo);
+ * - novità: "nuova", "debutta", "disponibile dal 3 dicembre" → si preferisce l'opera uscita vicino alla data dell'articolo.
+ */
+function inferPickContext(candidateTitle, excerpt = '', articleTs) {
+  const firstPara = String(excerpt).split(/\n\n/)[0] || '';
+  const pos = findMention(firstPara, candidateTitle);
+  let typeHint;
+  let isNew = false;
+  if (pos >= 0) {
+    // Frase della citazione: dal punto precedente (max 160 caratteri prima) al punto successivo (max 220 dopo)
+    const before = firstPara.slice(Math.max(0, pos - 160), pos);
+    const after = firstPara.slice(pos + candidateTitle.length, pos + candidateTitle.length + 220);
+    const sentBefore = before.slice(Math.max(before.lastIndexOf('. '), before.lastIndexOf('! '), before.lastIndexOf('? ')) + 1);
+    const dotAfter = after.search(/[.!?](?:\s|$)/);
+    const sentAfter = dotAfter >= 0 ? after.slice(0, dotAfter) : after;
+    const nearest = (re) => {
+      const a = sentAfter.search(re);
+      const bMatches = [...sentBefore.matchAll(new RegExp(re.source, 'gi'))];
+      const b = bMatches.length ? sentBefore.length - bMatches[bMatches.length - 1].index : -1;
+      const dists = [a >= 0 ? a : Infinity, b >= 0 ? b : Infinity];
+      return Math.min(...dists);
+    };
+    const dTv = nearest(TV_WORDS_RE);
+    const dMovie = nearest(MOVIE_WORDS_RE);
+    if (dTv !== Infinity || dMovie !== Infinity) typeHint = dTv <= dMovie ? 'tv' : 'movie';
+    isNew = NEW_RELEASE_RE.test(`${sentBefore} ${sentAfter}`);
+  }
+  return { typeHint, isNew, articleTs: Number.isFinite(articleTs) && articleTs > 0 ? articleTs : undefined };
+}
+
+/** Titolo citato di passaggio: "già dietro la macchina da presa di Heartstopper", "candidata all'Oscar per The Artist" */
+const PASSING_PREP_RE =
+  /\b(?:di|del|dello|della|dei|degli|delle|per|da|dal|dalla|dai|dagli|dietro|a|al|allo|alla|ai|agli|su|sul|sulla|con|come|tra|fra|in|nel|nella|nei|negli)\s+["«“]?\s*$/i;
+function isPassingMention(candidateTitle, paragraph = '') {
+  const pos = findMention(paragraph, candidateTitle);
+  if (pos <= 0) return false;
+  return PASSING_PREP_RE.test(paragraph.slice(Math.max(0, pos - 30), pos));
+}
+
 const tmdbLookupCache = new Map();
 
-async function verifyTitleOnTmdb(candidateTitle, apiKey, yearHint) {
-  const key = `${candidateTitle.toLowerCase().trim()}|${yearHint || ''}`;
+async function tmdbSearch(kind, query, apiKey) {
+  const url = `https://api.themoviedb.org/3/search/${kind}?api_key=${encodeURIComponent(
+    apiKey
+  )}&language=it-IT&query=${encodeURIComponent(query)}&include_adult=false`;
+  const res = await fetch(url, { headers: { Accept: 'application/json' } });
+  if (!res.ok) throw new Error(`TMDb ${res.status}`);
+  const data = await res.json();
+  const results = Array.isArray(data?.results) ? data.results : [];
+  if (kind === 'multi') return results.filter((r) => r.media_type === 'movie' || r.media_type === 'tv');
+  return results.map((r) => ({ ...r, media_type: kind }));
+}
+
+async function verifyTitleOnTmdb(candidateTitle, apiKey, yearHint, ctx = {}) {
+  const key = `${candidateTitle.toLowerCase().trim()}|${yearHint || ''}|${ctx.typeHint || ''}|${ctx.isNew ? 'new' : ''}|${
+    ctx.articleTs ? new Date(ctx.articleTs).toISOString().slice(0, 10) : ''
+  }`;
   if (tmdbLookupCache.has(key)) return tmdbLookupCache.get(key);
 
   const cleaned = candidateTitle
@@ -371,17 +447,20 @@ async function verifyTitleOnTmdb(candidateTitle, apiKey, yearHint) {
   }
 
   try {
-    const url = `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(
-      apiKey
-    )}&language=it-IT&query=${encodeURIComponent(cleaned)}&include_adult=false`;
-    const res = await fetch(url, { headers: { Accept: 'application/json' } });
-    if (!res.ok) {
-      tmdbLookupCache.set(key, null);
-      return null;
+    // La ricerca "multi" mescola film e serie e spesso lascia fuori gli omonimi meno noti (es. la miniserie
+    // "Orgoglio e pregiudizio" 2026 dietro al film del 2005): si cercano anche serie e film separatamente.
+    const [multi, tvRes, movieRes] = await Promise.all([
+      tmdbSearch('multi', cleaned, apiKey),
+      tmdbSearch('tv', cleaned, apiKey).catch(() => []),
+      tmdbSearch('movie', cleaned, apiKey).catch(() => [])
+    ]);
+    const multiRank = new Map(multi.map((r, i) => [`${r.media_type}-${r.id}`, i]));
+    const mediaResults = [...multi];
+    for (const r of [...tvRes, ...movieRes]) {
+      if (!multiRank.has(`${r.media_type}-${r.id}`) && !mediaResults.some((m) => m.media_type === r.media_type && m.id === r.id)) {
+        mediaResults.push(r);
+      }
     }
-    const data = await res.json();
-    const results = Array.isArray(data?.results) ? data.results : [];
-    const mediaResults = results.filter((r) => r.media_type === 'movie' || r.media_type === 'tv');
     if (mediaResults.length === 0) {
       tmdbLookupCache.set(key, null);
       return null;
@@ -399,6 +478,37 @@ async function verifyTitleOnTmdb(candidateTitle, apiKey, yearHint) {
     const resultYear = (r) => parseInt(String(r.release_date || r.first_air_date || '').slice(0, 4), 10);
     const titleMatches = mediaResults.filter(isTitleMatch);
     let best = titleMatches[0] || mediaResults[0];
+    // Più omonimi esatti: punteggio dal contesto dell'articolo (tipo citato, uscita vicina alla data
+    // dell'articolo per le novità), poi notorietà e posizione nella ricerca generale.
+    if (!yearHint && titleMatches.length > 1) {
+      const DAY = 24 * 60 * 60 * 1000;
+      const scoreOf = (r) => {
+        let s = 0;
+        if (ctx.typeHint) s += r.media_type === ctx.typeHint ? 5 : -5;
+        const dateStr = r.release_date || r.first_air_date || '';
+        const ts = dateStr ? Date.parse(dateStr) : NaN;
+        if (ctx.articleTs && Number.isFinite(ts)) {
+          const diffDays = (ts - ctx.articleTs) / DAY;
+          // Novità: uscita tra 4 mesi prima e 2 mesi dopo l'articolo
+          if (ctx.isNew && diffDays >= -120 && diffDays <= 60) s += 8;
+          else if (ctx.isNew && diffDays > 60) s += 2;
+          // Opere annunciate ma lontane (o ancora senza data) non battono quelle uscite
+        }
+        if (!dateStr) s -= 1;
+        s += Math.log10((r.popularity || 0) + 1);
+        const rank = multiRank.get(`${r.media_type}-${r.id}`);
+        if (rank !== undefined) s += Math.max(0, 1.5 - rank * 0.3);
+        if (!r.poster_path) s -= 2;
+        return s;
+      };
+      best = [...titleMatches].sort((a, b) => scoreOf(b) - scoreOf(a))[0];
+      if (process.env.EDITORIAL_DEBUG) {
+        console.log(
+          `  omonimi "${cleaned}" (${ctx.typeHint || '?'}${ctx.isNew ? ', novità' : ''}):`,
+          titleMatches.map((r) => `${r.media_type}:${r.id} ${(r.release_date || r.first_air_date || '').slice(0, 4)}=${scoreOf(r).toFixed(1)}`).join(', ')
+        );
+      }
+    }
     // Anno indicato nell'articolo ("Mamma, ho perso l'aereo (1990 – Disney+)"): tra gli omonimi vince l'anno più vicino
     // (es. "C'è posta per te" 1998 film e non il programma TV omonimo)
     if (yearHint && titleMatches.length > 1) {
@@ -616,9 +726,27 @@ async function main() {
     const seenTmdb = new Set();
     const candidateByPickId = new Map();
 
+    const articleTs = post.publishedAt ? new Date(post.publishedAt).getTime() : undefined;
+    const subjectParagraphs = new Set();
     for (const rawPick of parsed.rawPicks) {
-      const tmdb = await verifyTitleOnTmdb(rawPick.candidateTitle, tmdbKey, rawPick.yearHint);
+      // Paragrafo che presenta già un altro titolo: un titolo citato con "di …", "per …", "dietro …"
+      // è un riferimento (opere precedenti di registi e attori, classifiche), non un consiglio
+      const firstPara = String(rawPick.articleExcerpt || '').split(/\n\n/)[0];
+      const candPos = findMention(firstPara, rawPick.candidateTitle);
+      const paragraphHasSubject =
+        subjectParagraphs.has(firstPara) ||
+        [...candidateByPickId.values()].some((t) => {
+          const p = findMention(firstPara, t);
+          return p >= 0 && (candPos < 0 || p < candPos);
+        });
+      if (paragraphHasSubject && isPassingMention(rawPick.candidateTitle, firstPara)) {
+        if (process.env.EDITORIAL_DEBUG) console.log(`  citato di passaggio: ${rawPick.candidateTitle}`);
+        continue;
+      }
+      const ctx = inferPickContext(rawPick.candidateTitle, rawPick.articleExcerpt, articleTs);
+      const tmdb = await verifyTitleOnTmdb(rawPick.candidateTitle, tmdbKey, rawPick.yearHint, ctx);
       if (!tmdb) continue;
+      subjectParagraphs.add(firstPara);
       const dedupeKey = `${tmdb.mediaType}-${tmdb.tmdbId}`;
       if (seenTmdb.has(dedupeKey)) continue;
       seenTmdb.add(dedupeKey);
@@ -652,7 +780,17 @@ async function main() {
     // e attori, paragoni) compaiono una o due volte e vengono scartate. Vale anche se il titolo nomina un paragone
     // ("…ha già battuto Hunger Games al suo stesso gioco").
     const isListArticle = LIST_ARTICLE_RE.test(post.title);
-    const isUnnamedSubject = !isListArticle && UNNAMED_SUBJECT_RE.test(post.title);
+    // "Il thriller horror di Netflix che ha scalato le classifiche…": soggetto non nominato, ma solo se il titolo
+    // della notizia non nomina nessuna delle opere citate ("La serie The Lowdown torna…" resta una notizia mirata)
+    const headlineNormForSubject = ` ${normalizeForMatch(post.title)} `;
+    const headlineNamesAPick = verifiedPicks.some((p) =>
+      [p.title, candidateByPickId.get(p.id)].some((t) => {
+        const n = normalizeForMatch(t || '');
+        return n.length >= 4 && headlineNormForSubject.includes(` ${n} `);
+      })
+    );
+    const isUnnamedSubject =
+      !isListArticle && (UNNAMED_SUBJECT_RE.test(post.title) || (ARTICLE_LED_SUBJECT_RE.test(post.title) && !headlineNamesAPick));
 
     // Lista con voci datate/numerate e anno tra parentesi ("1 dicembre – Titolo (1990 – Disney+)"): contano solo le voci,
     // non i titoli citati di passaggio nelle descrizioni (es. il remake "C'è posta per te" nella voce di un altro film)
@@ -681,7 +819,14 @@ async function main() {
         const n = normalizeForMatch(candidateByPickId.get(p.id) || p.title);
         return !(n.length >= 4 && headlineNorm.includes(` ${n} `));
       });
-      const pool = notInHeadline.length > 0 ? notInHeadline : verifiedPicks;
+      let pool = notInHeadline.length > 0 ? notInHeadline : verifiedPicks;
+      // Notizia su una novità ("tornerà con una seconda stagione", "nuovissima serie"): il soggetto è un'opera recente,
+      // non le serie di anni fa citate nel testo o i nomi dei personaggi che coincidono con vecchi titoli
+      const articleYear = articleTs ? new Date(articleTs).getFullYear() : undefined;
+      if (articleYear && (NEW_RELEASE_RE.test(post.title) || /\bstagione\b|\bnuovissim/i.test(post.title))) {
+        const recent = pool.filter((p) => !p.year || p.year >= articleYear - 1);
+        if (recent.length > 0) pool = recent;
+      }
       // Solo tra i titoli verificati su TMDb: i nomi di attori/registi in grassetto non sono candidati.
       let top = pool[0];
       let topCount = top ? mentions(candidateByPickId.get(top.id)) : 0;
