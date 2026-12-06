@@ -3,15 +3,16 @@
   "maxArticles": 8,
   "sources": [
     {
+      "name": "Sorrisi",
+      "type": "wp-json",
+      "url": "https://www.sorrisi.com/wp-json/wp/v2/posts?tags=82&per_page=40&_embed=1",
+      "fallbackRssUrl": "https://www.sorrisi.com/tv/feed/"
+    },
+    {
       "name": "Best Movie",
       "type": "wp-json",
       "url": "https://www.bestmovie.it/wp-json/wp/v2/posts?per_page=80&_embed=1",
       "fallbackRssUrl": "https://www.bestmovie.it/feed/"
-    },
-    {
-      "name": "Everyeye Cinema",
-      "type": "rss",
-      "url": "https://cinema.everyeye.it/feed/"
     }
   ]
 }
