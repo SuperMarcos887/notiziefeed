@@ -147,9 +147,15 @@ function stripPlatformPrefix(text = '') {
 const MONTHS_IT = 'gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre';
 const LEADING_LIST_MARK_RE = new RegExp(`^(?:#?\\d{1,2}[.)]\\s+|\\d{1,2}°?\\s+(?:${MONTHS_IT})\\s*[–—-]\\s*)`, 'i');
 const TRAILING_YEAR_RE = /\s*\(\s*((?:19|20)\d{2})\s*(?:[–—,-]\s*([^)]*))?\)\s*$/;
+/** Data di uscita in coda al titolo (liste di novità): "Il capo perfetto – dal 2 dicembre", "“Jumanji” – dal 1° dicembre" */
+const TRAILING_RELEASE_DATE_RE = new RegExp(`\\s*[–—-]\\s*(?:dal|dall['’]|da|il|dal prossimo|in arrivo)\\s*\\d{1,2}°?\\s*(?:${MONTHS_IT})?.*$`, 'i');
+function stripTrailingReleaseDate(text = '') {
+  const t = text.replace(TRAILING_RELEASE_DATE_RE, '').trim();
+  return t.length >= 2 ? t : text;
+}
 const candidateHints = new Map();
 function cleanBoldCandidate(raw = '') {
-  let t = raw.trim().replace(/^["'«»]+|["'«».,:;!?]+$/g, '').trim();
+  let t = raw.trim().replace(/^["'«»“”]+|["'«»“”.,:;!?]+$/g, '').trim();
   t = t.replace(LEADING_LIST_MARK_RE, '').trim();
   const m = t.match(TRAILING_YEAR_RE);
   let hint = null;
@@ -174,7 +180,7 @@ function normalizeForMatch(text = '') {
 
 /** Titoli di articoli-lista ("Cosa vedere nel weekend", "24 film da vedere", "Le uscite di dicembre"): tutti i titoli contano */
 const LIST_ARTICLE_RE =
-  /cosa vedere|\b\d+\s+(?:film|serie|titoli|documentari|anime|cose|motivi)\b|migliori|uscite|novit[àa]|calendario|catalogo|weekend|fine settimana|stasera in tv|da recuperare|classifica/i;
+  /cosa vedere|da vedere questa settimana|nuovi film e serie|\b\d+\s+(?:film|serie|titoli|documentari|anime|cose|motivi)\b|migliori|uscite|novit[àa]|calendario|catalogo|weekend|fine settimana|stasera in tv|da recuperare|classifica/i;
 
 /** Titoli di notizie su un'opera non nominata ("Questa serie…", "C'è un thriller…", "Una nuova miniserie…") */
 const UNNAMED_SUBJECT_RE =
@@ -266,11 +272,16 @@ function formatDateIt(iso) {
 
 function extractEditorialSectionsFromHtml(html = '') {
   const blocks = [];
-  const blockRegex = /<(h2|h3|p|li|blockquote)[^>]*>([\s\S]*?)<\/\1>/gi;
+  const blockRegex = /<(h2|h3|h4|p|li|blockquote)([^>]*)>([\s\S]*?)<\/\1>/gi;
   let m;
   while ((m = blockRegex.exec(html)) !== null) {
-    const tag = m[1].toLowerCase();
-    const rawInner = m[2];
+    const rawTag = m[1].toLowerCase();
+    // h4 = sottotitolo di una lista (es. Sorrisi: titoli minori sotto la piattaforma): trattato come h3
+    const tag = rawTag === 'h4' ? 'h3' : rawTag;
+    const attrs = m[2] || '';
+    // Riquadri "Vedi anche" / schede correlate / etichette "Si può vedere su": non sono consigli
+    if (/class=["'][^"']*\b(?:card|related|correlat|guidatv)/i.test(attrs)) continue;
+    const rawInner = m[3];
     const text = stripTags(rawInner);
     if (!text || text.length < 4) continue;
     if (/^leggi anche[:\s]/i.test(text) || /^crediti/i.test(text)) continue;
@@ -313,7 +324,9 @@ function extractEditorialSectionsFromHtml(html = '') {
       }
 
       if (nextParas.length > 0) {
-        const cleanHeadingTitle = blk.bolds[0] || blk.text.replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+        const cleanHeadingTitle = stripTrailingReleaseDate(
+          blk.bolds[0] || blk.text.replace(/\s*\([^)]*\)\s*/g, ' ').trim()
+        ).replace(/^["'“”«»]+|["'“”«»]+$/g, '').trim();
         rawPicks.push({
           candidateTitle: cleanHeadingTitle,
           platform: detectPlatform(`${blk.text} ${nextParas[0]}`, currentPlatform),
@@ -326,7 +339,8 @@ function extractEditorialSectionsFromHtml(html = '') {
     }
 
     // Caso 2: Paragrafo o list item con titolo in grassetto/corsivo + spiegazione nell'articolo
-    if ((blk.tag === 'p' || blk.tag === 'li') && blk.bolds.length > 0 && blk.text.length >= 50) {
+    const isDatedListItem = blk.tag === 'li' && blk.text.length >= 6 && TRAILING_RELEASE_DATE_RE.test(blk.text);
+    if ((blk.tag === 'p' || blk.tag === 'li') && blk.bolds.length > 0 && (blk.text.length >= 50 || isDatedListItem)) {
       for (const cand of blk.bolds) {
         const wordCount = cand.split(/\s+/).length;
         // Le voci di una lista con data/anno ("22 dicembre – Mamma, ho riperso l'aereo: mi sono smarrito a New York (1992)")
@@ -699,7 +713,19 @@ async function main() {
 
   // Dal Giovedì alla Domenica (fuso Europe/Rome), l'articolo Weekend recente (ultimi 4 giorni) resta al #1;
   // dal Lunedì al Mercoledì, tutti gli articoli restano ordinati semplicemente dal più recente.
+  // L'articolo settimanale delle novità ("… da vedere questa settimana", es. Sorrisi il mercoledì) resta al #1 per 7 giorni.
   let relevant = relevantByDate;
+  {
+    const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const weeklyIdx = relevant.findIndex((p) => {
+      const ts = p.publishedAt ? new Date(p.publishedAt).getTime() : 0;
+      return /da vedere questa settimana|novit[àa] della settimana|uscite della settimana/i.test(p.title || '') && ts >= sevenDaysAgo;
+    });
+    if (weeklyIdx > 0) {
+      const [wk] = relevant.splice(weeklyIdx, 1);
+      relevant.unshift(wk);
+    }
+  }
   const romeWeekday = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Rome', weekday: 'short' }).format(new Date());
   const isWeekendWindow = ['Thu', 'Fri', 'Sat', 'Sun'].includes(romeWeekday);
   if (isWeekendWindow && relevantByDate.length > 1) {
@@ -843,7 +869,8 @@ async function main() {
         console.log(`[EditorialSync] Notizia su un titolo "${post.title}": tengo ${top.title} (${topCount} menzioni)`);
         verifiedPicks = focused;
       }
-    } else {
+    } else if (!/da vedere questa settimana|nuovi film e serie|\b\d+\s+(?:film|serie|titoli)\b/i.test(post.title)) {
+      // Liste ("I nuovi film e serie tv da vedere questa settimana", "30 film su Netflix"): tutti i titoli contano anche se il titolo della notizia ne nomina un paio
       const headlineNorm = ` ${normalizeForMatch(post.title)} `;
       const namedInHeadline = (t) => {
         const n = normalizeForMatch(t);
